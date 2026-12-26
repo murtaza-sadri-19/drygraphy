@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
 import os
 import sqlite3
 from typing import Any
@@ -37,7 +38,9 @@ CREATE TABLE IF NOT EXISTS symbols (
     logic_hash TEXT NOT NULL,
     effect_hash TEXT NOT NULL,
     route_signature TEXT,
-    blob_sha TEXT
+    blob_sha TEXT,
+    imports_json TEXT,
+    class_name TEXT
 );
 
 CREATE TABLE IF NOT EXISTS call_edges (
@@ -109,6 +112,8 @@ def load_cached_blobs(db_path: Path) -> dict[str, dict[str, Any]]:
                 effect_hash=sr["effect_hash"],
                 route_signature=sr["route_signature"],
                 calls=tuple(calls_by_uid.get(sr["symbol_uid"], ())),
+                imports=tuple(tuple(p) for p in json.loads(sr["imports_json"] or "[]")),
+                class_name=sr["class_name"],
             )
         )
 
@@ -152,18 +157,63 @@ def write_sacred_db_atomic(
             manifests,
         )
 
-        # Build quick symbol name -> uid index for static call resolution
-        uids_by_name: dict[str, list[str]] = {}
-        for sym, _ in symbols:
-            uids_by_name.setdefault(sym.name, []).append(sym.symbol_uid)
+        # Build symbol UID lookup for precise static call resolution:
+        #   1. self.<method> / this.<method> -> same file & class
+        #   2. bare <fn> -> same file, or resolved via explicit imports
+        #   3. <alias>.<fn> -> resolved via module import alias
+        # Unresolved method calls (e.g. obj.replace(), dict.items()) stay NULL (unknown).
+        all_uids: set[str] = {s.symbol_uid for s, _ in symbols}
+        module_to_files: dict[str, list[str]] = {}
+        for s, _ in symbols:
+            mod_dotted = s.rel_path.removesuffix(".py").removesuffix(".js").replace("/", ".")
+            module_to_files.setdefault(mod_dotted, []).append(s.rel_path)
+            if mod_dotted.endswith(".__init__"):
+                pkg = mod_dotted.removesuffix(".__init__")
+                module_to_files.setdefault(pkg, []).append(s.rel_path)
+
+        def resolve_call(caller: HashedSymbol, call_name: str) -> str | None:
+            import_map = dict(caller.imports)
+
+            # Case 1: self.method / cls.method / this.method
+            if call_name.startswith(("self.", "cls.", "this.")) and caller.class_name:
+                method = call_name.split(".", 1)[1]
+                if "." not in method:
+                    cand = f"{caller.rel_path}::{caller.class_name}.{method}"
+                    return cand if cand in all_uids else None
+                return None
+
+            # Case 2: bare function call (no dots)
+            if "." not in call_name:
+                local_cand = f"{caller.rel_path}::{call_name}"
+                if local_cand in all_uids:
+                    return local_cand
+                if call_name in import_map:
+                    target_mod_sym = import_map[call_name]
+                    if "." in target_mod_sym:
+                        mod_part, sym_part = target_mod_sym.rsplit(".", 1)
+                        for fpath in module_to_files.get(mod_part, ()):
+                            cand = f"{fpath}::{sym_part}"
+                            if cand in all_uids:
+                                return cand
+                return None
+
+            # Case 3: module_alias.func_name (e.g. net.with_retry)
+            parts = call_name.split(".")
+            if len(parts) == 2 and parts[0] in import_map:
+                mod_part = import_map[parts[0]]
+                for fpath in module_to_files.get(mod_part, ()):
+                    cand = f"{fpath}::{parts[1]}"
+                    if cand in all_uids:
+                        return cand
+            return None
 
         conn.executemany(
             """
             INSERT OR REPLACE INTO symbols(
                 symbol_uid, name, qualified_name, rel_path, language,
                 start_line, end_line, ast_nodes, logic_hash, effect_hash,
-                route_signature, blob_sha
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                route_signature, blob_sha, imports_json, class_name
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 (
@@ -179,6 +229,8 @@ def write_sacred_db_atomic(
                     s.effect_hash,
                     s.route_signature,
                     blob,
+                    json.dumps([list(p) for p in s.imports]),
+                    s.class_name,
                 )
                 for s, blob in symbols
             ],
@@ -187,9 +239,7 @@ def write_sacred_db_atomic(
         edge_rows: list[tuple[str, str, str | None]] = []
         for s, _ in symbols:
             for call_name in s.calls:
-                short = call_name.split(".")[-1]
-                targets = uids_by_name.get(short, [])
-                callee_uid = targets[0] if len(targets) == 1 else None
+                callee_uid = resolve_call(s, call_name)
                 edge_rows.append((s.symbol_uid, call_name, callee_uid))
 
         conn.executemany(
@@ -212,20 +262,13 @@ def get_metadata(conn: sqlite3.Connection) -> dict[str, str]:
 def find_downstream_callers(
     conn: sqlite3.Connection, target_uid: str, max_depth: int = 3
 ) -> list[dict[str, Any]]:
-    """Use a SQLite recursive CTE to find N-hop callers of a symbol."""
-    target_row = conn.execute(
-        "SELECT name FROM symbols WHERE symbol_uid = ?", (target_uid,)
-    ).fetchone()
-    if target_row is None:
-        return []
-    target_name = target_row["name"]
-
+    """Use a SQLite recursive CTE to find N-hop resolved callers of a symbol."""
     rows = conn.execute(
         """
         WITH RECURSIVE callers(uid, depth) AS (
             SELECT e.caller_uid, 1
             FROM call_edges e
-            WHERE e.callee_uid = ? OR (e.callee_uid IS NULL AND e.callee_name = ?)
+            WHERE e.callee_uid = ?
             UNION
             SELECT e.caller_uid, c.depth + 1
             FROM call_edges e
@@ -238,6 +281,6 @@ def find_downstream_callers(
         GROUP BY s.symbol_uid
         ORDER BY hop ASC, s.rel_path ASC
         """,
-        (target_uid, target_name, max_depth),
+        (target_uid, max_depth),
     ).fetchall()
     return [dict(r) for r in rows]

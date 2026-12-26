@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
+import re
 from typing import Any
 
 from tree_sitter import Language, Node, Parser
@@ -26,6 +27,9 @@ class ExtractedSymbol:
     params: tuple[str, ...]
     decorators: tuple[str, ...]
     calls: tuple[str, ...]
+    imports: tuple[tuple[str, str], ...]
+    class_name: str | None
+    router_prefixes: tuple[tuple[str, str], ...]
     node: Node
     source_bytes: bytes
 
@@ -48,6 +52,61 @@ def _count_nodes(node: Node) -> int:
 
 def _node_text(node: Node, source: bytes) -> str:
     return source[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
+
+
+def _extract_python_imports(root: Node, source: bytes) -> tuple[tuple[str, str], ...]:
+    """Extract (local_alias, module_or_symbol_path) pairs from Python imports."""
+    imports: list[tuple[str, str]] = []
+    for child in root.named_children:
+        if child.type == "import_statement":
+            for sub in child.named_children:
+                if sub.type == "dotted_name":
+                    mod = _node_text(sub, source)
+                    imports.append((mod.split(".")[0], mod))
+                elif sub.type == "aliased_import":
+                    name_n = sub.child_by_field_name("name")
+                    alias_n = sub.child_by_field_name("alias")
+                    if name_n and alias_n:
+                        imports.append((_node_text(alias_n, source), _node_text(name_n, source)))
+        elif child.type == "import_from_statement":
+            mod_n = child.child_by_field_name("module_name")
+            mod = _node_text(mod_n, source) if mod_n else ""
+            for sub in child.named_children:
+                if sub == mod_n:
+                    continue
+                if sub.type == "dotted_name":
+                    sym = _node_text(sub, source)
+                    imports.append((sym, f"{mod}.{sym}" if mod else sym))
+                elif sub.type == "aliased_import":
+                    name_n = sub.child_by_field_name("name")
+                    alias_n = sub.child_by_field_name("alias")
+                    if name_n and alias_n:
+                        sym = _node_text(name_n, source)
+                        imports.append(
+                            (_node_text(alias_n, source), f"{mod}.{sym}" if mod else sym)
+                        )
+    return tuple(imports)
+
+
+_ROUTER_PREFIX_RE = re.compile(
+    r"(?:APIRouter|Blueprint)\([^)]*?(?:prefix|url_prefix)\s*=\s*['\"]([^'\"]+)['\"]"
+)
+
+
+def _extract_router_prefixes(root: Node, source: bytes) -> dict[str, str]:
+    """Map router variable names to their configured prefix (e.g. router -> /v1/users)."""
+    prefixes: dict[str, str] = {}
+    for child in root.named_children:
+        if child.type == "expression_statement" and child.named_children:
+            assign = child.named_children[0]
+            if assign.type == "assignment":
+                left = assign.child_by_field_name("left")
+                right = assign.child_by_field_name("right")
+                if left and right and left.type == "identifier":
+                    m = _ROUTER_PREFIX_RE.search(_node_text(right, source))
+                    if m:
+                        prefixes[_node_text(left, source)] = m.group(1)
+    return prefixes
 
 
 def _extract_calls(node: Node, source: bytes, language: str) -> tuple[str, ...]:
@@ -100,6 +159,12 @@ def extract_symbols(
     """Parse source_bytes with tree-sitter and return all functions/methods."""
     parser = _get_parser(language)
     tree = parser.parse(source_bytes)
+    imports = _extract_python_imports(tree.root_node, source_bytes) if language == "python" else ()
+    router_prefixes = (
+        tuple(_extract_router_prefixes(tree.root_node, source_bytes).items())
+        if language == "python"
+        else ()
+    )
     symbols: list[ExtractedSymbol] = []
 
     def walk(node: Node, class_stack: list[str], decorators: tuple[str, ...]) -> None:
@@ -136,10 +201,13 @@ def extract_symbols(
                         language=language,
                         start_line=node.start_point[0] + 1,
                         end_line=node.end_point[0] + 1,
-                        ast_nodes=_count_nodes(node),
+                        ast_nodes=_count_nodes(body),
                         params=_extract_python_params(node, source_bytes),
                         decorators=decorators,
                         calls=_extract_calls(body, source_bytes, language),
+                        imports=imports,
+                        class_name=".".join(class_stack) if class_stack else None,
+                        router_prefixes=router_prefixes,
                         node=node,
                         source_bytes=source_bytes,
                     )
@@ -168,10 +236,13 @@ def extract_symbols(
                         language=language,
                         start_line=node.start_point[0] + 1,
                         end_line=node.end_point[0] + 1,
-                        ast_nodes=_count_nodes(node),
+                        ast_nodes=_count_nodes(body),
                         params=_extract_js_params(node, source_bytes),
                         decorators=decorators,
                         calls=_extract_calls(body, source_bytes, language),
+                        imports=imports,
+                        class_name=".".join(class_stack) if class_stack else None,
+                        router_prefixes=router_prefixes,
                         node=node,
                         source_bytes=source_bytes,
                     )

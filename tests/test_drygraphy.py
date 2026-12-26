@@ -69,6 +69,88 @@ def make_order(order_id):
     assert sym_a.route_signature == sym_b.route_signature
 
 
+def test_operators_and_string_literals_stay_distinct() -> None:
+    pairs = [
+        ("def f(a, b): return a and b", "def f(a, b): return a or b"),
+        ("def f(a, b): a += b\n return a", "def f(a, b): a -= b\n return a"),
+        ("def f(a, b): return a in b", "def f(a, b): return a not in b"),
+        ("def f(a, b): return a is b", "def f(a, b): return a is not b"),
+        ("def f(a, b): return a // b", "def f(a, b): return a % b"),
+        ('def f(a, b): return get("/users", a, b)', 'def f(a, b): return get("/admin", a, b)'),
+    ]
+    for code_left, code_right in pairs:
+        h_left = hash_symbol(extract_symbols("l.py", "python", code_left.encode())[0]).logic_hash
+        h_right = hash_symbol(extract_symbols("r.py", "python", code_right.encode())[0]).logic_hash
+        assert h_left != h_right, f"Expected distinct hashes for:\n{code_left}\nvs\n{code_right}"
+
+
+def test_body_only_node_count_gates_stubs() -> None:
+    stub = b"""
+def huge_signature_stub(
+    alpha: dict[str, list[int]],
+    beta: tuple[str, int, float],
+    gamma: list[dict[str, str]],
+) -> dict[str, int] | None:
+    pass
+"""
+    sym = extract_symbols("stub.py", "python", stub)[0]
+    assert sym.ast_nodes < 10
+
+
+def test_router_prefix_prevents_false_route_collisions() -> None:
+    users_router = b"""
+router = APIRouter(prefix="/v1/users")
+
+@router.get("/{id}")
+def get_user(id):
+    return fetch_user(id)
+"""
+    orders_router = b"""
+router = APIRouter(prefix="/v1/orders")
+
+@router.get("/{order_id}")
+def get_order(order_id):
+    return fetch_order(order_id)
+"""
+    sig_u = hash_symbol(extract_symbols("u.py", "python", users_router)[0]).route_signature
+    sig_o = hash_symbol(extract_symbols("o.py", "python", orders_router)[0]).route_signature
+    assert sig_u == "GET /v1/users/{param}"
+    assert sig_o == "GET /v1/orders/{param}"
+    assert sig_u != sig_o
+
+
+def test_unresolved_method_calls_do_not_create_false_hubs(tmp_path: Path) -> None:
+    (tmp_path / "models.py").write_text(
+        """
+class HostedList:
+    def replace(self, item):
+        x = item + 1
+        y = x * 2
+        if y > 10:
+            return y
+        return x
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "caller.py").write_text(
+        """
+def clean_text(s):
+    a = s.strip()
+    b = a.replace("x", "y")
+    if len(b) > 0:
+        return b
+    return a
+""",
+        encoding="utf-8",
+    )
+    from drygraphy.config import DrygraphyConfig
+    (tmp_path / ".drygraphy.yaml").write_text("min_ast_nodes: 10\n", encoding="utf-8")
+    build_sacred_graph(tmp_path)
+    q = query_symbol(tmp_path, "replace")
+    assert len(q["matches"]) == 1
+    assert q["matches"][0]["downstream_callers"] == []
+
+
 def test_file_merkle_hash_ignores_function_order() -> None:
     f1 = b"""
 def alpha(x):
@@ -119,6 +201,8 @@ def trivial():
     )
     (tmp_path / "service.py").write_text(
         """
+from core import with_retry
+
 def sync_orders(endpoint):
     data = with_retry(endpoint, 3)
     if data is None:

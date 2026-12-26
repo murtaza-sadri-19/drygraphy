@@ -13,6 +13,7 @@ DEFAULT_IGNORE_PATTERNS = [
     "**/*_test.py",
     "**/*.test.js",
     "**/*.spec.js",
+    "**/*.min.js",
     "**/migrations/**",
     "**/node_modules/**",
     "**/.venv/**",

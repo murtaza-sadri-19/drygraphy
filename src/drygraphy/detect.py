@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from fnmatch import fnmatch
+import os
 from pathlib import Path
 import subprocess
 
 SUPPORTED_EXTENSIONS = {".py": "python", ".js": "javascript", ".mjs": "javascript"}
+MAX_SOURCE_FILE_BYTES = 512 * 1024  # Skip vendored/minified bundles > 512 KB
 
 
 @dataclass(frozen=True)
@@ -71,7 +73,7 @@ def detect_files(
             if not lang or is_ignored(rel_path, ignore_patterns):
                 continue
             abs_path = repo_root / rel_path
-            if abs_path.is_file():
+            if abs_path.is_file() and abs_path.stat().st_size <= MAX_SOURCE_FILE_BYTES:
                 files.append(
                     SourceFile(
                         rel_path=rel_path.replace("\\", "/"),
@@ -82,20 +84,23 @@ def detect_files(
                 )
         return files
 
-    # Fallback for non-git or freshly initialized directories
-    for path in repo_root.rglob("*"):
-        if not path.is_file():
-            continue
-        ext = path.suffix.lower()
-        lang = SUPPORTED_EXTENSIONS.get(ext)
-        if not lang:
-            continue
-        rel = path.relative_to(repo_root).as_posix()
-        if is_ignored(rel, ignore_patterns):
-            continue
-        files.append(
-            SourceFile(rel_path=rel, abs_path=path, language=lang, blob_sha=None)
-        )
+    # Fallback for non-git or freshly initialized directories (prune ignored dirs early)
+    skip_dirs = {".git", "node_modules", ".venv", "dist", "build", "__pycache__", ".drygraphy"}
+    for root, dirnames, filenames in os.walk(repo_root):
+        dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+        root_path = Path(root)
+        for fname in filenames:
+            ext = Path(fname).suffix.lower()
+            lang = SUPPORTED_EXTENSIONS.get(ext)
+            if not lang:
+                continue
+            path = root_path / fname
+            rel = path.relative_to(repo_root).as_posix()
+            if is_ignored(rel, ignore_patterns) or path.stat().st_size > MAX_SOURCE_FILE_BYTES:
+                continue
+            files.append(
+                SourceFile(rel_path=rel, abs_path=path, language=lang, blob_sha=None)
+            )
     return files
 
 
