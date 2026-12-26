@@ -1,0 +1,11 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+.pytest_cache/
+
+# Drygraphy local Sacred Graph index (never commit binary DBs)
+.drygraphy/

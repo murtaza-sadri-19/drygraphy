@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "drygraphy"
+version = "0.1.0"
+description = "Deterministic AST logical hasher and Sacred Graph vs. Branch Diversion analyzer for AI-assisted codebases"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+keywords = ["ast", "tree-sitter", "duplicate-detection", "dry", "knowledge-graph", "ai-agents"]
+dependencies = [
+    "click>=8.1.7",
+    "pyyaml>=6.0.1",
+    "tree-sitter>=0.23.0",
+    "tree-sitter-python>=0.23.0",
+    "tree-sitter-javascript>=0.23.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+drygraphy = "drygraphy.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/drygraphy"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

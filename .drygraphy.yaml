@@ -1,0 +1,16 @@
+# Optional team heuristics for Drygraphy (works with zero config out of the box)
+sacred_branch: main
+
+# Anti-noise gate: skip trivial functions (getters, 1-liners, tiny DTOs)
+min_ast_nodes: 35
+
+# Paths/globs excluded from Sacred Graph & Diversion checks
+ignore_patterns:
+  - "**/test_*"
+  - "**/*_test.py"
+  - "**/*.test.js"
+  - "**/migrations/**"
+  - "**/node_modules/**"
+  - "**/.venv/**"
+  - "**/dist/**"
+  - "**/build/**"

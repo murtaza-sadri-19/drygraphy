@@ -1,0 +1,26 @@
+name: Drygraphy Diversion Check
+
+on:
+  pull_request:
+    branches: [main]
+
+jobs:
+  diversion-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install drygraphy
+        run: pip install .
+
+      - name: Build Sacred Graph (main) & Check Diversion (PR)
+        run: |
+          drygraphy build
+          drygraphy check --json-out > diversion-report.json
+          cat diversion-report.json
